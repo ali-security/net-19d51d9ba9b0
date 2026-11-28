@@ -1,0 +1,132 @@
+# Seal build for golang.org/x/net. Upstream has no GitHub Actions CI (it is
+# tested on the Go project's LUCI builders via `go test ./...`), so this
+# workflow mirrors that: build every package, run the full test suite, and
+# produce the module zip exactly as proxy.golang.org serves it.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # go.mod declares `go 1.24.0`
+          go-version: "1.24.x"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Create module zip
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree without this seal workflow: upstream
+          # ships no .github directory, so it must not enter the module zip.
+          rm -rf "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/zipper" build_output
+          mkdir -p "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/zipper" build_output
+          tar --exclude=./.git --exclude=./.github -cf - . | tar -xf - -C "$RUNNER_TEMP/modsrc"
+          cd "$RUNNER_TEMP/zipper"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.28.0
+          go run . golang.org/x/net v0.45.0 "$RUNNER_TEMP/modsrc" "$GITHUB_WORKSPACE/build_output/v0.45.0.zip"
+          unzip -l "$GITHUB_WORKSPACE/build_output/v0.45.0.zip" | tail -1
+
+      - name: Build
+        run: go build ./...
+
+      - name: Allow unprivileged ICMP sockets
+        # icmp.TestConcurrentNonPrivilegedListenPacket needs ping sockets,
+        # which the runner's kernel default (ping_group_range "1 0") forbids.
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+
+      - name: Give loopback a routable IPv6 address
+        # nettest.RoutedInterface("ip6", FlagLoopback) ignores ::1, so the
+        # ipv6 loopback tests (TestBPF, TestConnUnicastSocketOptions, ...)
+        # skip unless lo carries a non-::1 IPv6 address.
+        run: sudo ip -6 addr add fd00:5ea1::1/128 dev lo
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -count=1 -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            # -json (implies -v) so each skip can be paired with its own
+            # t.Skip message even when subtest output interleaves; the
+            # human-readable -v text is still streamed to the log.
+            set +e
+            go test -json -count=1 ./... | tee "$RUNNER_TEMP/full.json" | jq -j --unbuffered 'select(.Action=="output") | .Output'
+            rc=${PIPESTATUS[0]}
+            set -e
+            cat > "$RUNNER_TEMP/report.jq" <<'EOF'
+          reduce (.[] | select(.Test != null)) as $e ({};
+            ($e.Package + " " + $e.Test) as $k
+            | .[$k].t = $e.Test
+            | if $e.Action == "output" then .[$k].out += [$e.Output]
+              elif ($e.Action == "pass" or $e.Action == "fail" or $e.Action == "skip") then .[$k].res = $e.Action
+              else . end)
+          | to_entries
+          | (map(select(.value.res == "fail"))[] | "FAIL \(.key)"),
+            (map(select(.value.res == "skip"))[]
+             | "SKIP \(.key): \((.value.out // []) | map(select(test("^\\s*(=== |--- )") | not) | gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | join(" | "))"),
+            "TEST SUMMARY: \(map(select(.value.res == "pass" and (.value.t | contains("/") | not))) | length) top-level tests passed (\(map(select(.value.res == "pass")) | length) including subtests), \(map(select(.value.res == "fail")) | length) failed, \(map(select(.value.res == "skip")) | length) skipped"
+          EOF
+            echo "===== Package results ====="
+            jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail" or .Action == "skip")) | "\(.Action) \(.Package)"' "$RUNNER_TEMP/full.json"
+            echo "===== Failed / skipped tests (package test: reason) ====="
+            echo "NOTE: 'not supported on linux/amd64' skips come from nettest.SupportsRawSocket(), which probes socket(AF_INET|AF_INET6, SOCK_RAW, 0); Linux rejects protocol 0 for raw sockets even for root, so these tests skip on every Linux host (upstream's Linux builders included)."
+            echo "NOTE: 'not available on linux' / 'no available interface' multicast skips need a multicast-capable loopback interface; the runner's lo has no MULTICAST flag and no multicast route (enabling the flag makes the read loops block until timeout). 'avoid external network' (icmp TestDiag) runs only with the test's own -diag flag, which pings external hosts. 'too slow in -race mode' (hpack TestSlowIncrementalDecode) is an unconditional upstream t.Skip."
+            jq -rs -f "$RUNNER_TEMP/report.jq" "$RUNNER_TEMP/full.json"
+            echo "go test exit code: $rc"
+            exit "$rc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: build_output/v0.45.0.zip
+          if-no-files-found: error
